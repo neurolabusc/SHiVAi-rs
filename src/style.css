@@ -113,6 +113,7 @@ main#panels {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 2.5rem; /* fits the result panel's buttons, so all three heads match */
   padding: 5px 8px;
   border-bottom: 1px solid var(--border);
 }
@@ -120,6 +121,13 @@ main#panels {
 .panel-head .caption {
   font-size: 0.8rem;
   color: #b9c4ff;
+  white-space: nowrap;
+}
+
+.panel-head .spacer {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
