@@ -18,8 +18,10 @@ in Rust, for the browser (WebAssembly + WebGPU) and the command line (Metal, CUD
   (`tools/shivai_reference.py`); end-to-end runs are scored with `validation/score.py`.
 - Model files are pinned by `models.json` (checksums, licence CC BY-NC-SA 4.0, owner Fealinx, provenance,
   Hugging Face revision). Never change a model without regenerating it with `tools/lower.py` and re-pinning.
-- CPU: one packed-convolution path (`cpu.rs`). FP32 SME (`sme.c`, runtime-detected, M4+, layers with ≥ 16
-  output channels) else the portable register-tiled kernel (NEON + FMA on aarch64). Feature `sme` builds
+- CPU: FP32 SME (`sme.c`, runtime-detected, M4+): one call per output row (per x parity if
+  transposed), loading x runs from channel-planar copies of the input slices (`conv_rows`); else the packed (im2col) path with the
+  portable register-tiled kernel (NEON + FMA on aarch64). On aarch64 `cpu::exp` replaces libm so activations
+  vectorize. Feature `sme` builds
   `sme.c` only on macOS arm64; one notarized binary serves all Apple silicon.
 - GPU: `src/gpu.ts` and `crates/cli/src/metal.rs` wait every 8 layers; `crates/cli/src/cuda.rs` keeps at
   most 8 layers in flight. CUDA (Linux) has three convolution kernels: the shared implicit matrix
@@ -28,6 +30,12 @@ in Rust, for the browser (WebAssembly + WebGPU) and the command line (Metal, CUD
   grids that reach all three. libcuda and NVRTC are opened at run time (`libloading`): building needs no
   CUDA, and the default device falls back to the CPU without them. Kernels are cached by SHA-256 in
   `~/.cache/shivai-rs/cuda`.
+  On Apple7+ GPUs (M1 and later) Metal runs convolutions with padded channels in multiples of 8
+  (≤ 128 out) on FP32 simdgroup matrices (`simdgroup`: a simdgroup per run of one output row, no staging); its outputs are
+  bit-identical to the shared kernel's (same reduction order; checked on M4 Pro). Other GPUs use
+  the shared kernel; `tests/metal.rs` runs both.
+  WebGPU runs every convolution with `rows` (no workgroup staging; transposed layers by output
+  parity); the shared kernel's WGSL path is then unused, to prune in the dialect clean-up.
 - x86-64 CPU: `cpu::tiles` is also compiled with AVX2 + FMA and chosen at run time (Haswell or later);
   the binary's baseline stays SSE2.
 - Registration is `niimath -robustfov -allineate <t1 crop> -warp shr -cost nmi` in both CLI and browser
@@ -72,6 +80,6 @@ without a Metal device; setup failures fail. `SHIVAI_TEST_PORT` overrides the sm
 - Registration dominates run time (~14 s native, ~20 s in the browser with 8 threads). Option: a rigid
   schedule for niimath's fast engine (affine `-cost fast` takes 0.9 s but cut WMH Dice to 0.88).
 - Deferred clean-ups: `kernels.rs` emission dedup and dialect simplification (gate on byte-identical kernels); the
-  direct (≤ 8 channel) GPU path still declares workgroup arrays (benchmark before removing);
+  ≤ 8-channel branch of `conv` (Metal, CUDA) still declares workgroup arrays (benchmark before removing);
   `affine_transform`/`morph`/`transpose` hot loops (benchmark first); a synthetic CI test of
   `T1Prep → segment` (CI never sets `SHIVAI_REFERENCE_DIR`); SHA-pinned Actions.

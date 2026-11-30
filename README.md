@@ -68,8 +68,8 @@ Without marker flags, PVS is segmented, plus WMH when a FLAIR is given. `--devic
 needs `niimath`: the one beside `shivai-rs` is preferred, then the `PATH` (or `--niimath`). Without the
 package, `cargo build --release -p shivai-rs` builds `target/release/shivai-rs`.
 
-On an M4 Pro, T1 + FLAIR with all three markers takes about 23 s on Metal and 33 s on the CPU (SME on
-M4 and later, NEON on earlier Apple silicon); about 40 s in the browser.
+On an M4 Pro, T1 + FLAIR with all three markers takes about 20 s on Metal and 23 s on the CPU (SME on
+M4 and later, NEON on earlier Apple silicon); about 36 s in the browser.
 
 ### Linux and NVIDIA GPUs (CUDA)
 
@@ -166,8 +166,8 @@ its own message (`panicMessage`), not WebAssembly's bare "unreachable".
 
 With SHiVAi's reference outputs (`tools/shivai_reference.py`), `SHIVAI_REFERENCE_DIR=… SHIVAI_REFERENCE_T1=…
 cargo test --release -p shivai-core stages` compares every preprocessing step. `fixtures/conformance.*` (from
-`tools/make_fixture.py`) is the test every backend must pass; a new backend (for example CUDA) implements
-the three kernels in `crates/core/src/kernels.rs` and runs that plan.
+`tools/make_fixture.py`) is the test every backend must pass; a new backend adds
+its kernels to `crates/core/src/kernels.rs` and runs that plan.
 
 ### Publishing the web app
 

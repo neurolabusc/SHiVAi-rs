@@ -29,6 +29,12 @@ impl Session {
     pub fn new(plan: Plan) -> Result<Self, String> {
         let device =
             Device::system_default().ok_or("No Metal device is available; use --device cpu.")?;
+        let simdgroup = device.supports_family(MTLGPUFamily::Apple7);
+        Self::with_kernels(device, plan, simdgroup)
+    }
+
+    /// `simdgroup` false: the shared kernels only, for GPUs without simdgroup matrices.
+    pub fn with_kernels(device: Device, plan: Plan, simdgroup: bool) -> Result<Self, String> {
         let largest = plan.slots.iter().max().copied().unwrap_or(0) as u64 * 4;
         if largest > device.max_buffer_length() {
             return Err(format!(
@@ -47,7 +53,7 @@ impl Session {
             .collect();
         let mut steps = Vec::new();
         for step in &plan.steps {
-            let k = kernel(step, Lang::Msl);
+            let k = kernel(step, Lang::Msl { simdgroup });
             let library = device
                 .new_library_with_source(&k.code, &opts)
                 .map_err(|e| format!("{}: {e}", step.node.out))?;

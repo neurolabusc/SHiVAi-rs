@@ -13,19 +13,39 @@ pub struct Session {
 fn act(a: Act, v: f32) -> f32 {
     match a {
         Act::None => v,
-        Act::Swish => v / (1.0 + (-v).exp()),
-        Act::Sigmoid => 1.0 / (1.0 + (-v).exp()),
+        Act::Swish => v / (1.0 + exp(-v)),
+        Act::Sigmoid => 1.0 / (1.0 + exp(-v)),
     }
+}
+
+/// expf without a library call, so activation loops vectorize: Cephes' range reduction and
+/// polynomial (≤ 1.1 ulp on the clamped range), 2^n from the exponent bits. aarch64 only: the
+/// x86-64 baseline has no FMA, so `mul_add` would itself be a library call.
+#[inline(always)]
+fn exp(x: f32) -> f32 {
+    if !cfg!(target_arch = "aarch64") {
+        return x.exp();
+    }
+    let x = x.clamp(-87.0, 88.0);
+    let n = (x * std::f32::consts::LOG2_E).round_ties_even();
+    let r = n.mul_add(-0.693_359_4, x);
+    let r = n.mul_add(2.121_944_4e-4, r);
+    let mut p = 1.987_569_1e-4_f32;
+    for c in [
+        1.398_199_9e-3,
+        8.333_452e-3,
+        4.166_579_6e-2,
+        0.166_666_65,
+        0.5,
+    ] {
+        p = p.mul_add(r, c);
+    }
+    let e = (p * r).mul_add(r, r) + 1.0;
+    e * f32::from_bits(((n as i32 + 127) as u32) << 23)
 }
 
 /// `out[r][c] = Σ_k a[k][r] · b[k][c]` for one block: `a` is depth × ROWS, `b` depth × cols.
 fn matmul(a: &[f32], b: &[f32], out: &mut [f32], rows: usize, cols: usize, depth: usize) {
-    #[cfg(all(feature = "sme", target_os = "macos", target_arch = "aarch64"))]
-    // SME's 16-wide tiles waste most lanes on narrow layers, where NEON tiles are faster.
-    if cols >= 16 && crate::sme::available() {
-        crate::sme::matmul(a, b, out, rows, cols, depth);
-        return;
-    }
     #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
         // SAFETY: AVX2 and FMA were detected at run time.
@@ -113,8 +133,166 @@ fn madd<const FUSED: bool>(x: f32, w: f32, acc: f32) -> f32 {
 /// Positions per block: each block is packed (im2col) once and multiplied by the weights.
 const ROWS: usize = 64;
 
+/// Bias, residual and activation of `out` (positions × pout) from its sums.
+fn finish(step: &Step, sums: &[f32], b: &[f32], residual: Option<&[f32]>, out: &mut [f32]) {
+    let pout = step.shape.padded;
+    if step.in_place {
+        for (acc, sum) in out.chunks_mut(pout).zip(sums.chunks(pout)) {
+            for ((a, &v), &bias) in acc.iter_mut().zip(sum).zip(b) {
+                *a += v + bias;
+            }
+        }
+    } else {
+        for (acc, sum) in out.chunks_mut(pout).zip(sums.chunks(pout)) {
+            for ((a, &v), &bias) in acc.iter_mut().zip(sum).zip(b) {
+                *a = v + bias;
+            }
+        }
+    }
+    if let Some(r) = residual {
+        for (a, &v) in out.iter_mut().zip(r) {
+            *a += v;
+        }
+    }
+    match step.node.act {
+        Act::None => {}
+        Act::Swish => out.iter_mut().for_each(|a| *a = act(Act::Swish, *a)),
+        Act::Sigmoid => out.iter_mut().for_each(|a| *a = act(Act::Sigmoid, *a)),
+    }
+}
+
+/// SME: one kernel call per output row (per x parity if transposed), loading x runs directly from
+/// channel-planar copies of the input slices instead of packing 27 copies of every input. Same tap order and products as
+/// `conv_impl`, minus its zero terms. Tasks take a few output slices and transpose each input
+/// slice they need once.
+#[cfg(all(feature = "sme", target_os = "macos", target_arch = "aarch64"))]
+fn conv_rows(
+    step: &Step,
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    residual: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    use crate::sme::{conv_row, Tap};
+    let n = &step.node;
+    let [_, ih, iw] = step.inputs[0].dims;
+    let [d, h, wd] = step.shape.dims;
+    let (pin, pout, k, cin) = (step.inputs[0].padded, step.shape.padded, n.k, n.cin);
+    let transposed = n.op == Op::ConvT;
+    let stride = match n.op {
+        Op::Conv { stride } => stride,
+        _ => 1,
+    };
+    let dims = step.inputs[0].dims;
+    // Input coordinate of output `o` for tap `t` on axis `a`.
+    let source = |o: usize, t: usize, a: usize| -> Option<usize> {
+        let s = if transposed {
+            if o < t || !(o - t).is_multiple_of(2) {
+                return None;
+            }
+            (o - t) / 2
+        } else {
+            (o * stride + t).checked_sub(step.pad_begin[a])?
+        };
+        (s < dims[a]).then_some(s)
+    };
+    let plane = ih * cin * iw;
+    let slice = h * wd * pout;
+    let per = d.div_ceil(64);
+    chunks_mut_enumerate(out, per * slice, |(chunk, out)| {
+        let mut planes: Vec<(usize, Vec<f32>)> = Vec::with_capacity(k);
+        let mut spare: Vec<Vec<f32>> = Vec::new();
+        let mut sums = vec![0f32; wd * pout];
+        let mut taps = Vec::with_capacity(k * k * k);
+        for (i, out) in out.chunks_mut(slice).enumerate() {
+            let od = chunk * per + i;
+            let needed: Vec<(usize, usize)> = (0..k)
+                .filter_map(|td| source(od, td, 0).map(|s| (td, s)))
+                .collect();
+            planes.retain_mut(|(s, buf)| {
+                let keep = needed.iter().any(|&(_, n)| n == *s);
+                if !keep {
+                    spare.push(std::mem::take(buf));
+                }
+                keep
+            });
+            for &(_, s) in &needed {
+                if planes.iter().any(|(p, _)| *p == s) {
+                    continue;
+                }
+                let mut buf = spare.pop().unwrap_or_else(|| vec![0.0; plane + 1]);
+                let src = &x[s * ih * iw * pin..][..ih * iw * pin];
+                for (row, dst) in src.chunks(iw * pin).zip(buf.chunks_mut(cin * iw)) {
+                    for (xi, v) in row.chunks(pin).enumerate() {
+                        for (c, &v) in v[..cin].iter().enumerate() {
+                            dst[c * iw + xi] = v;
+                        }
+                    }
+                }
+                planes.push((s, buf));
+            }
+            for (oh, out) in out.chunks_mut(wd * pout).enumerate() {
+                // ConvT: even and odd x take different taps; each parity is a unit-stride run.
+                for parity in 0..if transposed { 2 } else { 1 } {
+                    taps.clear();
+                    for &(td, s) in &needed {
+                        let buf = &planes.iter().find(|(p, _)| *p == s).unwrap().1;
+                        for th in 0..k {
+                            let Some(sh) = source(oh, th, 1) else {
+                                continue;
+                            };
+                            for tx in 0..k {
+                                if transposed && tx % 2 != parity {
+                                    continue;
+                                }
+                                let x = if transposed {
+                                    (parity as i64 - tx as i64) / 2
+                                } else {
+                                    tx as i64 - step.pad_begin[2] as i64
+                                };
+                                taps.push(Tap {
+                                    row: buf[sh * cin * iw..].as_ptr(),
+                                    x,
+                                    w: w[((td * k + th) * k + tx) * cin * pout..][..cin * pout]
+                                        .as_ptr(),
+                                });
+                            }
+                        }
+                    }
+                    let (count, ostride) = if transposed {
+                        ((wd + 1 - parity) / 2, 2 * pout)
+                    } else {
+                        (wd, pout)
+                    };
+                    // SAFETY: rows are whole planar rows of `buf` (one float of slack), weights
+                    // whole cin × pout taps.
+                    unsafe {
+                        conv_row(
+                            &taps,
+                            cin,
+                            iw,
+                            stride,
+                            count,
+                            pout,
+                            &mut sums[parity * pout..],
+                            ostride,
+                        )
+                    };
+                }
+                let pos = (od * h + oh) * wd * pout;
+                finish(step, &sums, b, residual.map(|r| &r[pos..]), out);
+            }
+        }
+    });
+}
+
 /// `residual`: a separate residual buffer; for an in-place step `out` already holds it.
 fn conv(step: &Step, x: &[f32], w: &[f32], b: &[f32], residual: Option<&[f32]>, out: &mut [f32]) {
+    #[cfg(all(feature = "sme", target_os = "macos", target_arch = "aarch64"))]
+    if crate::sme::available() {
+        return conv_rows(step, x, w, b, residual, out);
+    }
     if step.node.op == Op::ConvT {
         conv_impl::<true>(step, x, w, b, residual, out);
     } else {
@@ -193,29 +371,13 @@ fn conv_impl<const TRANSPOSED: bool>(
             }
         }
         matmul(packed, w, sums, rows, pout, depth);
-        if step.in_place {
-            for (acc, sum) in out.chunks_mut(pout).zip(sums.chunks(pout)) {
-                for ((a, &v), &bias) in acc.iter_mut().zip(sum).zip(b) {
-                    *a += v + bias;
-                }
-            }
-        } else {
-            for (acc, sum) in out.chunks_mut(pout).zip(sums.chunks(pout)) {
-                for ((a, &v), &bias) in acc.iter_mut().zip(sum).zip(b) {
-                    *a = v + bias;
-                }
-            }
-        }
-        if let Some(r) = residual {
-            for (a, &v) in out.iter_mut().zip(&r[block * ROWS * pout..]) {
-                *a += v;
-            }
-        }
-        match n.act {
-            Act::None => {}
-            Act::Swish => out.iter_mut().for_each(|a| *a = act(Act::Swish, *a)),
-            Act::Sigmoid => out.iter_mut().for_each(|a| *a = act(Act::Sigmoid, *a)),
-        }
+        finish(
+            step,
+            sums,
+            b,
+            residual.map(|r| &r[block * ROWS * pout..]),
+            out,
+        );
     };
     let scratch = || (vec![0.0; depth * ROWS], vec![0.0; ROWS * pout]);
     #[cfg(feature = "parallel")]
@@ -331,6 +493,82 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    // Runs of 70 outputs (a second 64-position pass), stride 1 and 2 and transposed, padded input
+    // channels and an 8-wide output: integer data, so the row kernel must equal the packed path.
+    #[cfg(all(feature = "sme", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn conv_rows_matches_packed() {
+        use crate::plan::{same_pad_begin, Shape, Step};
+        use crate::shiva::{Act, Node, Op};
+        if !crate::sme::available() {
+            return;
+        }
+        for (op, input, cout) in [
+            (Op::Conv { stride: 1 }, [3usize, 4, 70], 24),
+            (Op::Conv { stride: 2 }, [5, 4, 140], 8),
+            (Op::ConvT, [2, 3, 70], 8),
+        ] {
+            let (cin, pin, k) = (5, 8, 3);
+            let s = match op {
+                Op::Conv { stride } => stride,
+                _ => 1,
+            };
+            let dims = input.map(|n| {
+                if op == Op::ConvT {
+                    2 * n
+                } else {
+                    n.div_ceil(s)
+                }
+            });
+            let step = Step {
+                node: Node {
+                    op: op.clone(),
+                    out: String::new(),
+                    x: vec![],
+                    k,
+                    same: true,
+                    cin,
+                    cout,
+                    act: Act::None,
+                    add: None,
+                    w: (0, 0),
+                    b: (0, 0),
+                },
+                inputs: vec![Shape {
+                    dims: input,
+                    channels: cin,
+                    padded: pin,
+                }],
+                shape: Shape {
+                    dims,
+                    channels: cout,
+                    padded: cout,
+                },
+                pad_begin: input.map(|n| same_pad_begin(n, k, s)),
+                crop: [0; 3],
+                in_place: false,
+                slot: 0,
+                input_slots: vec![],
+            };
+            let x: Vec<f32> = (0..input.iter().product::<usize>() * pin)
+                .map(|i| (i % 7) as f32 - 3.0)
+                .collect();
+            let w: Vec<f32> = (0..k * k * k * cin * cout)
+                .map(|i| (i % 5) as f32 - 2.0)
+                .collect();
+            let b: Vec<f32> = (0..cout).map(|i| i as f32).collect();
+            let len = dims.iter().product::<usize>() * cout;
+            let (mut rows, mut packed) = (vec![0.0; len], vec![0.0; len]);
+            super::conv_rows(&step, &x, &w, &b, None, &mut rows);
+            if op == Op::ConvT {
+                super::conv_impl::<true>(&step, &x, &w, &b, None, &mut packed);
+            } else {
+                super::conv_impl::<false>(&step, &x, &w, &b, None, &mut packed);
+            }
+            assert_eq!(rows, packed, "{op:?}");
+        }
+    }
+
     type Matmul = fn(&[f32], &[f32], &mut [f32], usize, usize, usize);
 
     // A partial block (63 rows) and column tiles of 8 and 4 (24 and 12 columns): integer data, so
@@ -341,7 +579,7 @@ mod tests {
         for cols in [24usize, 12] {
             let a: Vec<_> = (0..depth * 64).map(|i| (i % 7) as f32 - 3.0).collect();
             let b: Vec<_> = (0..depth * cols).map(|i| (i % 5) as f32 - 2.0).collect();
-            // matmul is SME (24 columns) or AVX2 + FMA where available, so also check the portable kernels.
+            // matmul is AVX2 + FMA where available, so also check the portable kernels.
             let mut kernels: Vec<Matmul> = vec![super::matmul];
             if cols == 24 {
                 kernels.push(super::tiles::<8>);

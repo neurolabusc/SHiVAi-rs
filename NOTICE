@@ -10,6 +10,7 @@ Also ported: nibabel.processing.conform / rescale_affine (MIT), scipy.ndimage.af
 spline interpolation (BSD-3-Clause) and quickshear (BSD-3-Clause, Schimke & Hale 2011).
 The GPU convolution blocking follows Neurodesk's gpu-unet WebGPU executor (MIT). src/dcm2niix and
 public/coi-sw.js are adapted from EdgeReg (BSD-2-Clause, Chris Rorden).
+cpu::exp uses the range reduction and polynomial of Cephes' expf (Stephen L. Moshier).
 
 The SME microkernel follows brainchop-core's FP32 SME implementation
 (https://github.com/neuroneural/brainchop-core), under the MIT License:

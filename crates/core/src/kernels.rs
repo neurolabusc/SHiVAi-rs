@@ -2,7 +2,9 @@
 // description.
 // Convolutions are an FP32 implicit matrix multiplication: a workgroup stages a reduction chunk of
 // activations and weights in workgroup memory and every thread accumulates a register block of
-// positions by output channels; layers with ≤ 8 padded output channels accumulate directly. Activations may be stored as f16 (WGSL with shader-f16); arithmetic
+// positions by output channels; layers with ≤ 8 padded output channels accumulate directly. Metal runs
+// most convolutions on simdgroup matrices instead (`simdgroup`) and WebGPU all of them without
+// staging (`rows`). Activations may be stored as f16 (WGSL with shader-f16); arithmetic
 // is always f32. Bindings, in order: conv = input, weights, biases, result[, residual];
 // concat = first, second, result.
 use crate::plan::Step;
@@ -21,7 +23,10 @@ pub enum Lang {
     Wgsl {
         half: bool,
     },
-    Msl,
+    /// `simdgroup`: the GPU has simdgroup matrices (Apple7 and later).
+    Msl {
+        simdgroup: bool,
+    },
     /// CUDA C++ for NVRTC; the entry point is `main0`, like MSL.
     Cuda,
 }
@@ -168,6 +173,13 @@ pub fn kernel(step: &Step, lang: Lang) -> Kernel {
         .flatten()
     {
         k
+    } else if let Some(k) = (lang == Lang::Msl { simdgroup: true })
+        .then(|| simdgroup(step))
+        .flatten()
+    {
+        k
+    } else if let Lang::Wgsl { half } = lang {
+        rows(step, half)
     } else {
         conv(step, lang)
     }
@@ -496,6 +508,356 @@ extern \"C\" __global__ void __launch_bounds__({threads}) main0(const float* __r
     })
 }
 
+/// WebGPU convolution without staging: a thread accumulates P positions along w (TX apart) by CT
+/// output channels, reading 4 input channels at a time straight from storage and looping over
+/// only the taps that reach it. A transposed layer is 8 stride-1 classes, one per output parity
+/// (as in `direct`). Threads are TX (w) × TY (h); grid z splits classes and output channels.
+fn rows(step: &Step, half: bool) -> Kernel {
+    const P: usize = 2;
+    const TX: usize = 8;
+    const TY: usize = 8;
+    let n = &step.node;
+    let [dd, h, w] = step.shape.dims;
+    let [id, ih, iw] = step.inputs[0].dims;
+    let (pin, pout, k) = (step.inputs[0].padded, step.shape.padded, n.k);
+    let transposed = n.op == Op::ConvT;
+    let stride = match n.op {
+        Op::Conv { stride } => stride,
+        _ => 1,
+    };
+    let [qd, qh, qw] = if transposed {
+        [dd, h, w].map(|v| v.div_ceil(2))
+    } else {
+        [dd, h, w]
+    };
+    let ct = (4..=16)
+        .rev()
+        .step_by(4)
+        .find(|c| pout.is_multiple_of(*c))
+        .unwrap(); // padded channels are multiples of 4
+    let ct4 = ct / 4;
+    let (gw, gh) = (qw.div_ceil(TX * P), qh.div_ceil(TY));
+    let classes = if transposed { 8 } else { 1 };
+    let t = if half { "f16" } else { "f32" };
+    let residual_binding = n.add.is_some() && !step.in_place;
+    let mut s = format!(
+        "{enable}
+@group(0) @binding(0) var<storage, read> input: array<vec4<{t}>>;
+@group(0) @binding(1) var<storage, read> weights: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> biases: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> result: array<vec4<{t}>>;
+{res}
+@compute @workgroup_size({TX}, {TY}, 1)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>) {{
+  let qw0 = group.x % {gw}u * {span}u + local_id.x;
+  let qh = group.x / {gw}u * {TY}u + local_id.y;
+  let qd = group.y;
+  let c0 = group.z / {classes}u * {ct4}u;
+  let pc = group.z % {classes}u;
+  let pd = i32(pc >> 2u); let ph = i32((pc >> 1u) & 1u); let pw = i32(pc & 1u);
+",
+        enable = if half { "enable f16;" } else { "" },
+        res = if residual_binding {
+            format!("@group(0) @binding(4) var<storage, read> residual: array<vec4<{t}>>;")
+        } else {
+            String::new()
+        },
+        span = TX * P,
+    );
+    for i in 0..P {
+        for j in 0..ct4 {
+            let _ = writeln!(s, "  var acc{i}_{j} = vec4<f32>(0.0);");
+        }
+    }
+    let (k_, id_, ih_, iw_) = (k as i32, id as i32, ih as i32, iw as i32);
+    let (pin4, pout4) = (pin / 4, pout / 4);
+    // Input coordinate along each axis of lattice point q for its tap (k from the class start).
+    let (start, step_, coord): (&[&str; 3], i32, [String; 3]) = if transposed {
+        (
+            &["pd", "ph", "pw"],
+            2,
+            [
+                "i32(qd) - (kd - pd) / 2".into(),
+                "i32(qh) - (kh - ph) / 2".into(),
+                "i32(qw0 + {o}u) - (kw - pw) / 2".into(),
+            ],
+        )
+    } else {
+        let [p0, p1, p2] = step.pad_begin;
+        (
+            &["0", "0", "0"],
+            1,
+            [
+                format!("i32(qd) * {stride} + kd - {p0}"),
+                format!("i32(qh) * {stride} + kh - {p1}"),
+                format!("i32(qw0 + {{o}}u) * {stride} + kw - {p2}"),
+            ],
+        )
+    };
+    let _ = writeln!(
+        s,
+        "  for (var kd = {sd}; kd < {k_}; kd += {step_}) {{
+    let x = {cx};
+    if (x < 0 || x >= {id_}) {{ continue; }}
+    for (var kh = {sh}; kh < {k_}; kh += {step_}) {{
+      let y = {cy};
+      if (y < 0 || y >= {ih_}) {{ continue; }}
+      let plane = (u32(x) * {ih}u + u32(y)) * {iw}u;
+      for (var kw = {sw}; kw < {k_}; kw += {step_}) {{
+        let t = u32((kd * {k_} + kh) * {k_} + kw);",
+        sd = start[0],
+        sh = start[1],
+        sw = start[2],
+        cx = coord[0],
+        cy = coord[1],
+    );
+    for i in 0..P {
+        let z = coord[2].replace("{o}", &(i * TX).to_string());
+        let _ = writeln!(
+            s,
+            "        let z{i} = {z};
+        let ok{i} = z{i} >= 0 && z{i} < {iw_};
+        let at{i} = (plane + u32(clamp(z{i}, 0, {last}))) * {pin4}u;",
+            last = iw_ - 1
+        );
+    }
+    let _ = writeln!(
+        s,
+        "        for (var ci = 0u; ci < {pin4}u; ci++) {{
+          let wb = (t * {pin}u + ci * 4u) * {pout4}u + c0;"
+    );
+    for i in 0..P {
+        let _ = writeln!(
+            s,
+            "          let x{i} = select(vec4<f32>(0.0), vec4<f32>(input[at{i} + ci]), ok{i});"
+        );
+    }
+    for j in 0..ct4 {
+        let _ = writeln!(
+            s,
+            "          let w{j}a = weights[wb + {j}u]; let w{j}b = weights[wb + {}u]; let w{j}c = weights[wb + {}u]; let w{j}d = weights[wb + {}u];",
+            pout4 + j,
+            2 * pout4 + j,
+            3 * pout4 + j
+        );
+        for i in 0..P {
+            let _ = writeln!(
+                s,
+                "          acc{i}_{j} += x{i}.x * w{j}a; acc{i}_{j} += x{i}.y * w{j}b; acc{i}_{j} += x{i}.z * w{j}c; acc{i}_{j} += x{i}.w * w{j}d;"
+            );
+        }
+    }
+    s.push_str("        }\n      }\n    }\n  }\n");
+    let out = |q: &str, par: &str| {
+        if transposed {
+            format!("2u * {q} + u32({par})")
+        } else {
+            q.to_string()
+        }
+    };
+    let d = Dialect {
+        msl: false,
+        cuda: false,
+        store: t,
+    };
+    let residual = match (&n.add, step.in_place) {
+        (None, _) => "",
+        (Some(_), true) => " value += vec4<f32>(result[at]);",
+        (Some(_), false) => " value += vec4<f32>(residual[at]);",
+    };
+    let _ = writeln!(
+        s,
+        "  let od = {}; let oh = {};
+  if (od >= {dd}u || oh >= {h}u) {{ return; }}",
+        out("qd", "pd"),
+        out("qh", "ph")
+    );
+    for i in 0..P {
+        let _ = writeln!(
+            s,
+            "  let ow{i} = {};\n  if (ow{i} < {w}u) {{",
+            out(&format!("(qw0 + {}u)", i * TX), "pw")
+        );
+        for j in 0..ct4 {
+            let _ = writeln!(
+                s,
+                "    {{ let at = ((od * {h}u + oh) * {w}u + ow{i}) * {pout4}u + c0 + {j}u; var value = acc{i}_{j} + biases[c0 + {j}u];{residual} {} result[at] = vec4<{t}>(value); }}",
+                activation(n.act, &d)
+            );
+        }
+        s.push_str("  }\n");
+    }
+    s.push_str("}\n");
+    let mut bindings = vec![
+        Binding::Slot(step.input_slots[0]),
+        Binding::Weights,
+        Binding::Biases,
+        Binding::Slot(step.slot),
+    ];
+    if residual_binding {
+        bindings.push(Binding::Slot(step.input_slots[1]));
+    }
+    Kernel {
+        code: s,
+        groups: [(gw * gh) as u32, qd as u32, (classes * pout / ct) as u32],
+        threads: [TX as u32, TY as u32, 1],
+        bindings,
+    }
+}
+
+/// Simdgroups per threadgroup of the Metal matrix kernel.
+const SIMD_GROUPS: usize = 4;
+
+/// Metal convolution on 8×8 FP32 simdgroup matrices: a simdgroup owns a run of output positions
+/// along one output row (one x parity of it for a transposed layer, so every tap it visits is
+/// uniform) by all output channels, and loads its activation and weight tiles straight from
+/// device memory: no workgroup staging or barriers. Lanes hold their tiles' elements in the
+/// layout of `thread_elements()`; x outside the input reads zero. Padded channels must be
+/// multiples of 8 (others, and very wide layers, use `conv`).
+fn simdgroup(step: &Step) -> Option<Kernel> {
+    let n = &step.node;
+    let [dd, h, w] = step.shape.dims;
+    let [id, ih, iw] = step.inputs[0].dims;
+    let (pin, pout, k) = (step.inputs[0].padded, step.shape.padded, n.k);
+    let blocks = pout / 8;
+    if pin % 8 != 0 || pout % 8 != 0 || blocks > 16 {
+        return None;
+    }
+    let transposed = n.op == Op::ConvT;
+    let stride = match n.op {
+        Op::Conv { stride } => stride,
+        _ => 2,
+    };
+    let vp = (16 / blocks).min(8); // 8-position row blocks per simdgroup: ≤ 16 accumulators
+    let parities = if transposed { 2 } else { 1 };
+    let count = if transposed { w.div_ceil(2) } else { w };
+    let segments = count.div_ceil(8 * vp);
+    let tiles = dd * h * parities * segments;
+    let [p0, p1, p2] = step.pad_begin;
+    // Input row of output row (od, oh) for tap (td, th), or skip the tap.
+    let source = if transposed {
+        "int sd = int(od) - int(td), sh = int(oh) - int(th);
+      if (sd < 0 || sh < 0 || (sd & 1) != 0 || (sh & 1) != 0) continue;
+      sd /= 2; sh /= 2;"
+            .to_string()
+    } else {
+        format!("int sd = int(od * {stride}u + td) - {p0}, sh = int(oh * {stride}u + th) - {p1};")
+    };
+    // Input x of the lane's position i for tap tx.
+    let (skip, sx, ow) = if transposed {
+        (
+            "if (((par + tx) & 1u) != 0u) continue;",
+            "int(i) + (int(par) - int(tx)) / 2".to_string(),
+            "par + 2u * i",
+        )
+    } else {
+        ("", format!("int(i * {stride}u + tx) - {p2}"), "i")
+    };
+    let residual_binding = n.add.is_some() && !step.in_place;
+    let residual = match (&n.add, step.in_place) {
+        (None, _) => "",
+        (Some(_), true) => " value += *(device float2*)(result + at);",
+        (Some(_), false) => " value += *(device const float2*)(residual + at);",
+    };
+    let act = match n.act {
+        Act::None => "",
+        Act::Swish => " value = value / (1.0f + exp(-value));",
+        Act::Sigmoid => " value = 1.0f / (1.0f + exp(-value));",
+    };
+    let code = format!(
+        "#include <metal_stdlib>
+using namespace metal;
+kernel void main0(device const float* input [[buffer(0)]], device const float* weights [[buffer(1)]],
+  device const float* biases [[buffer(2)]], device float* result [[buffer(3)]]{res},
+  uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+  uint lane [[thread_index_in_simdgroup]]) {{
+  uint tile = group * {SIMD_GROUPS}u + sg;
+  if (tile >= {tiles}u) return;
+  uint seg = tile % {segments}u, row = tile / {segments}u, par = row % {parities}u;
+  row /= {parities}u;
+  uint oh = row % {h}u, od = row / {h}u;
+  uint count = {count_expr};
+  uint mr = (lane >> 1 & 3u) | (lane >> 2 & 4u), mc = (lane & 1u) * 2u + (lane >> 3 & 1u) * 4u;
+  uint first = seg * {span}u + mr;
+  simdgroup_float8x8 acc[{vp}][{blocks}];
+  _Pragma(\"clang loop unroll(full)\") for (uint v = 0; v < {vp}u; v++)
+    _Pragma(\"clang loop unroll(full)\") for (uint o = 0; o < {blocks}u; o++)
+      acc[v][o] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  for (uint td = 0; td < {k}u; td++) {{
+    for (uint th = 0; th < {k}u; th++) {{
+      {source}
+      if (sd < 0 || sh < 0 || sd >= {id} || sh >= {ih}) continue;
+      device const float* plane = input + (uint(sd) * {ih}u + uint(sh)) * {iw}u * {pin}u;
+      for (uint tx = 0; tx < {k}u; tx++) {{
+        {skip}
+        device const float* x[{vp}];
+        float keep[{vp}];
+        _Pragma(\"clang loop unroll(full)\") for (uint v = 0; v < {vp}u; v++) {{
+          uint i = first + v * 8u;
+          int s = {sx};
+          keep[v] = (i < count && s >= 0 && s < {iw}) ? 1.0f : 0.0f;
+          x[v] = plane + uint(clamp(s, 0, {iw} - 1)) * {pin}u + mc;
+        }}
+        device const float* wt = weights + ((td * {k}u + th) * {k}u + tx) * {pin}u * {pout}u + mr * {pout}u + mc;
+        for (uint c = 0; c < {pin}u; c += 8u) {{
+          simdgroup_float8x8 b[{blocks}];
+          _Pragma(\"clang loop unroll(full)\") for (uint o = 0; o < {blocks}u; o++) {{
+            float2 e = *(device const float2*)(wt + c * {pout}u + o * 8u);
+            b[o].thread_elements()[0] = e.x; b[o].thread_elements()[1] = e.y;
+          }}
+          _Pragma(\"clang loop unroll(full)\") for (uint v = 0; v < {vp}u; v++) {{
+            float2 e = *(device const float2*)(x[v] + c) * keep[v];
+            simdgroup_float8x8 a;
+            a.thread_elements()[0] = e.x; a.thread_elements()[1] = e.y;
+            _Pragma(\"clang loop unroll(full)\") for (uint o = 0; o < {blocks}u; o++)
+              simdgroup_multiply_accumulate(acc[v][o], a, b[o], acc[v][o]);
+          }}
+        }}
+      }}
+    }}
+  }}
+  _Pragma(\"clang loop unroll(full)\") for (uint v = 0; v < {vp}u; v++) {{
+    uint i = first + v * 8u;
+    if (i >= count) continue;
+    uint position = (od * {h}u + oh) * {w}u + {ow};
+    _Pragma(\"clang loop unroll(full)\") for (uint o = 0; o < {blocks}u; o++) {{
+      uint at = position * {pout}u + o * 8u + mc;
+      float2 value = float2(acc[v][o].thread_elements()[0], acc[v][o].thread_elements()[1])
+        + *(device const float2*)(biases + o * 8u + mc);{residual}{act}
+      *(device float2*)(result + at) = value;
+    }}
+  }}
+}}
+",
+        res = if residual_binding {
+            ", device const float* residual [[buffer(4)]]"
+        } else {
+            ""
+        },
+        count_expr = if transposed {
+            format!("({w}u - par + 1u) / 2u")
+        } else {
+            format!("{w}u")
+        },
+        span = 8 * vp,
+    );
+    let mut bindings = vec![
+        Binding::Slot(step.input_slots[0]),
+        Binding::Weights,
+        Binding::Biases,
+        Binding::Slot(step.slot),
+    ];
+    if residual_binding {
+        bindings.push(Binding::Slot(step.input_slots[1]));
+    }
+    Some(Kernel {
+        code,
+        groups: [tiles.div_ceil(SIMD_GROUPS) as u32, 1, 1],
+        threads: [32 * SIMD_GROUPS as u32, 1, 1],
+        bindings,
+    })
+}
+
 fn conv(step: &Step, lang: Lang) -> Kernel {
     let d = Dialect {
         msl: lang != Lang::Wgsl { half: false } && lang != Lang::Wgsl { half: true },
@@ -812,7 +1174,7 @@ fn concat(step: &Step, lang: Lang) -> Kernel {
             c1 = c[1],
             c2 = c[2]
         ),
-        Lang::Msl => format!(
+        Lang::Msl { .. } => format!(
             "#include <metal_stdlib>\nusing namespace metal;
 kernel void main0(device const float* first [[buffer(0)]], device const float* second [[buffer(1)]],
   device float* result [[buffer(2)]], uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {{
